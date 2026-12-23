@@ -1,8 +1,8 @@
-//! Platform layer for the macOS port.
+//! Platform layer for the macOS build.
 //!
 //! Every function here is a no-op (or the previous default) on other platforms, so
 //! Windows and Linux behave exactly as before. macOS code lives in `macos.rs` and the
-//! Objective-C shim in `macos/shim/`. Upstream files only call into this module.
+//! Objective-C shim in `macos/shim/`. Shared files only call into this module.
 
 #[cfg(target_os = "macos")]
 pub mod coop_helper;

@@ -1,5 +1,5 @@
 // swift-tools-version:6.2
-// Looking Glass Setup: the macOS game-data helper (fork: macOS port).
+// Looking Glass Setup: the macOS game-data helper.
 // Built by tools/build_macos.py with `xcrun swift build -c release`; no dependencies.
 import PackageDescription
 

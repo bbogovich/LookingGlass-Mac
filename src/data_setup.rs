@@ -1,4 +1,4 @@
-//! Game-data check and import for platform setup front ends (fork: macOS port).
+//! Game-data check and import for platform setup front ends (used by macOS).
 //!
 //! The rules mirror `Setup.cmd` (the Windows setup), so every platform accepts the
 //! same data and lays out `private/game-data` the same way. The macOS Setup helper

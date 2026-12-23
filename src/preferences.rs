@@ -230,7 +230,7 @@ impl Preferences {
             let (w, h) = SIZES[self.resolution];
             // Menu resolutions are framebuffer pixels, independent of desktop DPI.
             // Fullscreen remains borderless at the desktop's native resolution.
-            crate::platform::set_window_size(w, h); // fork: macOS fits pixels to the screen
+            crate::platform::set_window_size(w, h); // macOS fits pixels to the screen.
         }
     }
     pub fn bind(&mut self, row: usize, name: &str, pad: bool) -> bool {

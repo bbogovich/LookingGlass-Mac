@@ -17,7 +17,7 @@ fn main() {
         }
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        macos_shim(); // fork: see macos/shim/lg_platform.m
+        macos_shim(); // See macos/shim/lg_platform.m.
     }
 }
 

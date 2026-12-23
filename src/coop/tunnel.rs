@@ -17,7 +17,7 @@ pub const HELPER_VERSION: &str = "2026.10.2";
 const HELPER_HASH: &str = "12c7c887f8aaab779aef1dfa9b60673530a5adb88ecc55dd6df8f56e0b70f199";
 #[cfg(not(target_os = "macos"))]
 const HELPER_SIZE: u64 = 55_329_336;
-// fork: the unpacked darwin-arm64 binary of the same release.
+// The unpacked darwin-arm64 binary of the same release.
 #[cfg(target_os = "macos")]
 const HELPER_HASH: &str = "823f993ef362fba5e0e288db6f3452d8de34291632971c7a40b79548420e9a18";
 #[cfg(target_os = "macos")]
@@ -58,7 +58,7 @@ fn verified(path: &Path) -> Result<()> {
 /// constants; paths are passed via environment values, never interpolated code.
 pub fn ensure_helper(directory: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
     ensure!(
-        // fork: macOS on Apple Silicon has its own download path.
+        // macOS on Apple Silicon has its own download path.
         cfg!(windows) || cfg!(all(target_os = "macos", target_arch = "aarch64")),
         "Automatic internet hosting currently supports Windows and macOS."
     );
@@ -76,7 +76,7 @@ pub fn ensure_helper(directory: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     ));
-    // fork: macOS fetches Cloudflare's archive with curl instead of PowerShell.
+    // macOS fetches Cloudflare's archive with curl instead of PowerShell.
     #[cfg(target_os = "macos")]
     let mut child = crate::platform::coop_helper::start_helper_download(&partial)?;
     #[cfg(not(target_os = "macos"))]

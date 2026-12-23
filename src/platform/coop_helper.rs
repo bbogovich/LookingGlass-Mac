@@ -1,6 +1,6 @@
 //! macOS download of the co-op internet helper (Cloudflare's `cloudflared`).
 //!
-//! Upstream fetches the Windows `.exe` with PowerShell. On macOS Cloudflare ships the
+//! Windows fetches the `.exe` with PowerShell. On macOS Cloudflare ships the
 //! same pinned release as a `.tgz` holding one signed `cloudflared` binary, so the
 //! game downloads it with the system `curl`, checks the archive, and unpacks it with
 //! the system `bsdtar`. `coop::tunnel` still checks the unpacked binary's size and

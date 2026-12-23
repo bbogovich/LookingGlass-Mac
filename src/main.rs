@@ -179,7 +179,7 @@ fn main() {
 fn run() -> Result<()> {
     platform::init_working_dir()?;
     if data_setup::command()? {
-        return Ok(()); // fork: data check/import commands for the setup helpers
+        return Ok(()); // Data check/import commands for the macOS Setup helper.
     }
     if let Some(result) = coop::check::cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
         return result;

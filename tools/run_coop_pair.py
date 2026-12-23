@@ -1,4 +1,4 @@
-"""Interactive, two-process co-op launcher for macOS (fork counterpart of run_coop_pair.ps1).
+"""Interactive, two-process co-op launcher for macOS (counterpart of run_coop_pair.ps1).
 
 Usage: python3 tools/run_coop_pair.py --data <base-folder> [--menu | --local] [--map gvillage]
 
