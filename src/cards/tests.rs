@@ -32,6 +32,27 @@ fn guard(kind: Kind) -> Guard {
 }
 
 #[test]
+fn airborne_spawn_falls_from_emitter_and_resumes_midair() {
+    let w = floor();
+    let eye = vec3(3000., 0., 48.);
+    for kind in [Kind::Heart, Kind::Spade] {
+        let mut g = Guard::new(kind, Vec3::Z * 200., 0., 1., 17);
+        g.start_airborne();
+        g.place(&w);
+        assert_eq!(g.feet.z, 200.);
+        tick(&mut g, &w, eye, 30);
+        assert!((160. ..190.).contains(&g.feet.z));
+        let mut restored: Guard = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        for _ in 0..100 {
+            tick(&mut g, &w, eye, 1);
+            tick(&mut restored, &w, eye, 1);
+            assert_eq!(g.feet, restored.feet);
+        }
+        assert!(g.feet.z.abs() < 0.2);
+    }
+}
+
+#[test]
 fn coop_nearer_player_in_blind_spot_does_not_hide_visible_partner() {
     for kind in [Kind::Heart, Kind::Spade] {
         let mut g = guard(kind);
@@ -171,11 +192,20 @@ fn heart_seeking_is_bounded_and_does_not_retarget_missing_demon() {
         age: 0.,
         victim: crate::dice::ALICE,
     });
-    g.projectiles(&floor(), vec3(200., 200., 48.), &mut Feedback::default());
-    assert!(g.shots[0].direction.y > 0. && g.shots[0].direction.y < 0.018);
+    let world = floor();
+    let eye = vec3(200., 200., 48.);
+    for _ in 0..11 {
+        g.projectiles(&world, eye, &mut Feedback::default());
+        assert_eq!(g.shots[0].direction, Vec3::X);
+    }
+    g.projectiles(&world, eye, &mut Feedback::default());
+    let v = g.shots[0].direction;
+    assert!((v.y.atan2(v.x).to_degrees() - 7.).abs() < 0.001);
     g.shots[0].victim = crate::dice::SUMMON;
     let direction = g.shots[0].direction;
-    g.projectiles(&floor(), vec3(-200., -200., 48.), &mut Feedback::default());
+    for _ in 0..13 {
+        g.projectiles(&world, vec3(-200., -200., 48.), &mut Feedback::default());
+    }
     assert_eq!(g.shots[0].direction, direction);
 }
 #[test]

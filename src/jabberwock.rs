@@ -512,6 +512,12 @@ impl Encounter {
     }
 }
 impl LevelController for Encounter {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        if let Some(at) = self.personal_essence(local) {
+            emit(crate::loot::Grade::Medium, at, self.saved.clock);
+        }
+    }
+
     fn coop_prepare(&mut self, players: &mut [crate::level::CoopPlayer<'_>; 2]) {
         self.alive = players.iter().any(|p| p.stats.alive());
         self.pair_state();
@@ -709,6 +715,7 @@ impl LevelController for Encounter {
                 },
                 radius: if s.spiral { 200. } else { 100. },
                 only_models: false,
+                additive: false,
                 flare: false,
             })
             .collect()
@@ -1067,6 +1074,7 @@ impl LevelController for Encounter {
             .iter()
             .enumerate()
             .map(|(i, w)| crate::loot::Source {
+                corpse_visible: w.actor.health <= 0. && w.actor.visual_scale(&self.data) > 0.,
                 id: self.saved.kind.base() + 100 + i,
                 feet: w.actor.feet,
                 grade: crate::loot::Grade::Medium,

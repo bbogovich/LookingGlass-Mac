@@ -1,4 +1,5 @@
 mod acting;
+mod blood;
 mod ambient_animation;
 mod animation_events;
 mod ant;
@@ -31,11 +32,13 @@ mod data_setup;
 mod decorations;
 mod dice;
 mod dismember;
+mod drugview;
 mod duchess;
 mod duchess_check;
 mod electric;
 mod encounters;
 mod entity;
+mod entity_light;
 mod environment;
 mod event;
 mod event_check;
@@ -52,6 +55,7 @@ mod gym;
 mod hud;
 mod input;
 mod interaction;
+mod impact_marks;
 mod inventory;
 mod jabberwock;
 mod ladybug;
@@ -102,6 +106,7 @@ mod school2_coop_route;
 mod school_return;
 mod school_return_route;
 mod school_route;
+mod script_machine;
 mod skeletal;
 mod sky;
 mod sky_performance_check;
@@ -593,6 +598,9 @@ fn run() -> Result<()> {
     }
     if o.capture.is_some() && o.frames.is_none() {
         bail!("--capture requires --frames");
+    }
+    if o.frames.is_some() {
+        frame_profile::begin_load();
     }
     let mut assets = Assets::open(&o.data)?;
     if mode == "campaign-playtest" {

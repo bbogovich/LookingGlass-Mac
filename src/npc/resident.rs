@@ -4,6 +4,8 @@ use crate::{boojum, ladybug};
 
 pub const BOOJUM_CLIPS: &[&str] = &[
     "fly",
+    "idle_base",
+    "idle_to_fly",
     "attack_scream",
     "pain1",
     "death_part01",
@@ -15,7 +17,10 @@ pub const DIAMOND_CLIPS: &[&str] = &[
     "run",
     "alert1",
     "stand_attack",
+    "walk_2attack",
+    "staffcock",
     "pain1",
+    "pain2",
     "death_1",
     "death_frozen",
 ];
@@ -59,6 +64,22 @@ pub struct Resident {
     accumulator: f64,
 }
 impl Resident {
+    pub(super) fn corpse_visible(&self, data: &Data) -> bool {
+        if self.health() > 0. { return false; }
+        let scale = match &self.body {
+            Body::Wildlife(b) => b.visual_scale(data),
+            Body::Insect(b) => b.visual_scale(data),
+            Body::Snark(b) => b.visual_scale(data),
+            Body::Plant(b) => b.visual_scale(data),
+            Body::Magma(b) => b.visual_scale(data),
+            Body::Card(g) => g.fade(data),
+            Body::Diamond(g) => g.body_scale(data.clips[g.clip()].duration()),
+            Body::Boojum(b) => b.body_scale(boo_timing(data)),
+            Body::Ladybug(b) => b.visual_scale(),
+        };
+        scale > 0.00001
+    }
+
     pub fn new(spawn: &Spawn, map: &Bsp, name: &str) -> Result<Option<Self>> {
         let body = match spawn.model.as_str() {
             "cardguard_diamond" => {
@@ -79,13 +100,28 @@ impl Resident {
                 Body::Ladybug(b)
             }
             model if crate::plants::Kind::from_model(model).is_some() => {
-                Body::Plant(crate::plants::Plant::new(
+                let mut plant = crate::plants::Plant::new(
                     crate::plants::Kind::from_model(model).unwrap(),
                     spawn.origin,
                     spawn.yaw,
                     spawn.scale,
                     spawn.resident_spawn.unwrap_or(0),
-                ))
+                );
+                // Placed mushrooms usually have a target but no targetname of
+                // their own. Match the original (unsettled) BSP spawn first.
+                if plant.kind == crate::plants::Kind::Mushroom {
+                    let source = map.entities.iter().find(|e| {
+                        e.get("model").and_then(|m| model_name(&m.to_ascii_lowercase())).as_ref() == Some(&spawn.model)
+                            && e.get("origin").and_then(|o| vector(o)) == Some(spawn.origin)
+                    });
+                    plant.spit_to = source
+                        .and_then(|e| e.get("target"))
+                        .filter(|t| !t.is_empty())
+                        .and_then(|t| map.entities.iter().find(|e| e.get("targetname") == Some(t)))
+                        .and_then(|e| e.get("origin"))
+                        .and_then(|o| vector(o));
+                }
+                Body::Plant(plant)
             }
             model if crate::cards::Kind::from_model(model).is_some() => {
                 let mut g = crate::cards::Guard::new(
@@ -97,6 +133,11 @@ impl Resident {
                         .resident_spawn
                         .unwrap_or_else(|| spawn.origin.x.to_bits() as usize),
                 );
+                if name == "hedge1" && spawn.resident_spawn.is_some_and(|id| {
+                    map.entities[id].get("classname").is_some_and(|c| c == "func_spawn")
+                }) {
+                    g.start_airborne();
+                }
                 if name == "grounds2"
                     && matches!(spawn.name.as_str(), "heartguard01" | "heartguard02")
                 {
@@ -210,6 +251,19 @@ impl Resident {
             Body::Insect(b) => b.yaw,
             Body::Magma(b) => b.yaw,
             Body::Wildlife(b) => b.yaw,
+        }
+    }
+    pub fn take_puddles(&mut self) -> Vec<Vec3> {
+        match &mut self.body {
+            Body::Magma(g) => std::mem::take(&mut g.puddles),
+            _ => Vec::new(),
+        }
+    }
+    /// Phantasmagoria ice chain world hits (point, normal) awaiting their decal.
+    pub fn take_chain_landings(&mut self) -> Vec<(Vec3, Vec3)> {
+        match &mut self.body {
+            Body::Wildlife(c) => std::mem::take(&mut c.landings),
+            _ => Vec::new(),
         }
     }
     pub fn health(&self) -> f32 {
@@ -594,27 +648,14 @@ impl Resident {
                 } else {
                     g.time
                 };
-                let scale = g.scale
-                    * if g.frozen {
-                        (2.5 - g.time).clamp(0., 1.)
-                    } else if g.health <= 0. {
-                        (clip.duration() - g.time).clamp(0., 1.)
-                    } else {
-                        1.
-                    };
+                let scale = g.body_scale(clip.duration());
                 (g.clip(), time, g.state.loops(), scale, true, g.frozen)
             }
 
             Body::Boojum(b) => {
                 let timing = boo_timing(&model.data);
                 let (clip, time, looping) = b.clip(timing);
-                let scale = if b.frozen {
-                    (2.5 - b.time).clamp(0., 1.)
-                } else if b.health <= 0. {
-                    1. - ((b.time - timing.death) / 1.4).clamp(0., 1.)
-                } else {
-                    1.
-                };
+                let scale = b.body_scale(timing);
                 (clip, time, looping, scale, true, b.frozen)
             }
             Body::Ladybug(b) => {
@@ -659,7 +700,10 @@ impl Resident {
                 self.health() > 0.,
                 Transform {
                     translation: self.position(),
-                    rotation: Quat::from_rotation_z(self.yaw()),
+                    rotation: match &self.body {
+                        Body::Boojum(b) => b.rotation(),
+                        _ => Quat::from_rotation_z(self.yaw()),
+                    },
                 },
                 scale,
                 fullbright,
@@ -732,17 +776,29 @@ impl Resident {
                     }
                 }
                 gl_use_default_material();
-                ladybug::Art::effects(b);
             }
         }
     }
 }
-fn boo_timing(data: &Data) -> boojum::Timing {
+fn mouth_tag(data: &Data, i: usize) -> Transform {
+    let clip = &data.clips["attack_scream"];
+    crate::clockwork::Rig::tag(
+        data,
+        "attack_scream",
+        clip.frame_time * crate::boojum::FX_FRAMES[i],
+        "tag_emitter_mouth",
+    )
+}
+pub(super) fn boo_timing(data: &Data) -> boojum::Timing {
     boojum::Timing {
         frame: data.clips["attack_scream"].frame_time,
         attack: data.clips["attack_scream"].duration(),
         pain: data.clips["pain1"].duration(),
         death: data.clips["death_part01"].duration(),
+        fly: data.clips["fly"].duration(),
+        start: data.clips["idle_to_fly"].duration(),
+        mouth: std::array::from_fn(|i| mouth_tag(data, i).translation),
+        mouth_rot: std::array::from_fn(|i| mouth_tag(data, i).rotation),
     }
 }
 
@@ -754,5 +810,13 @@ fn diamond_timing(data: &Data) -> combat::Timing {
         hit: data.clips["stand_attack"].frame_time * 5.,
         pain: data.clips["pain1"].duration(),
         death: data.clips["death_1"].duration(),
+        settle: 0.,
+        ready: data.clips["walk_2attack"].duration(),
+        cock: data.clips["staffcock"].duration(),
+        pain2: data.clips["pain2"].duration(),
+        attack2: 0.,
+        hit2: 0.,
+        ready_hit: data.clips["walk_2attack"].frame_time * 6.,
+        ready_damage: 1.,
     }
 }

@@ -499,6 +499,13 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
                 }
             }
             look.update(focused && !overlay && !launch.drive && playing, &mut yaw, &mut pitch);
+            if playing && !overlay && !launch.drive && !arena.stage.busy() && !arena.stage.story.busy() {
+                if let Some(body) = display.as_ref().map(|frame| &frame.players[local.index()]).filter(|b| b.stats.alive()) {
+                    if let Some(source) = arena.npcs.tether_source(body.player.eye()) {
+                        body.player.face_tether(&mut yaw, source, elapsed);
+                    }
+                }
+            }
             let flat = vec2(yaw.cos(), yaw.sin());
             let right = vec2(yaw.sin(), -yaw.cos());
             let direction = vec3(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
@@ -846,7 +853,13 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
                     z_near: 2., z_far: 30000., ..Default::default() };
                 set_camera(&view);
                 effects.update(assets, &scene.map, &scene.world, &arena, frame, local, camera_eye)?;
-                crate::lighting::select(effects.lights(&arena), camera_eye, &scene.world);
+                let personal = &frame.players[local.index()].stats;
+                let mut lights = effects.lights(&arena);
+                pickup_art.stage_lights(&arena.stage.interactions, Some(local.index()), &mut lights);
+                lights.extend(pickup_art.essence_lights(
+                    &arena.pickups, personal, &arena.visit_key, frame.tick as f32 * FIXED_DT,
+                ));
+                crate::lighting::select(lights, camera_eye, &scene.world);
                 crate::render_fx::begin_view(&view, frame.tick as f32 * FIXED_DT, &scene.atmosphere, false);
                 draw_phases[1] = section.elapsed().as_secs_f32()*1000.;
                 let section = Instant::now();
@@ -885,7 +898,7 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
                 draw_phases[3] = section.elapsed().as_secs_f32()*1000.;
                 let section = Instant::now();
                 arena.npcs.draw(camera_eye, (target - camera_eye).normalize_or_zero(), &scene.atmosphere, false);
-                let personal = &frame.players[local.index()].stats;
+                effects.impacts.draw(camera_eye);
                 let body = &visual.players[local.index()];
                 let can_aim = !overlay && playing && personal.alive() && scripted.is_none()
                     && !arena.stage.busy() && !arena.stage.story.busy()
@@ -905,9 +918,6 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
                     elapsed, camera_eye, &scene.atmosphere);
                 hud.draw_pickups(&arena.pickups, personal, camera_eye, frame.tick as f32 * FIXED_DT);
                 pickup_art.draw(&arena.pickups, personal, &arena.visit_key, &scene.atmosphere, camera_eye, frame.tick as f32 * FIXED_DT);
-                if let Some(loot) = personal.loot.get(&arena.visit_key) {
-                    pickup_art.draw(&loot.pickups(&arena.visit_key), personal, &arena.visit_key, &scene.atmosphere, camera_eye, frame.tick as f32 * FIXED_DT);
-                }
                 draw_phases[4] = section.elapsed().as_secs_f32()*1000.;
                 let section = Instant::now();
                 scene.draw_with_particles(camera_eye, listening.normalize_or_zero(),

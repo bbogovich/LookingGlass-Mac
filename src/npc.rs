@@ -1,11 +1,13 @@
 //! Placed, animated characters with bounded local reactions. No original AI/scripts run.
 mod ambient;
+mod pupil;
 pub(crate) mod attack_fx;
 mod garden;
 pub(crate) fn garden_check(a:&mut Assets)->Result<()> { garden::check(a) }
 pub mod ant_check;
 pub mod electric_check;
 pub mod opening_check;
+mod boojum_art;
 mod burrow_art;
 pub mod burrow_check;
 mod card_art;
@@ -287,6 +289,8 @@ struct Metadata {
     name: String,
     bounds: Option<(Vec3, Vec3)>,
     airborne: bool,
+    /// `noshadow` in the tiki's server block: CG_ModelAnim then never sets RF_SHADOW.
+    noshadow: bool,
 }
 /// Read only the init/server declaration, excluding comments, client effects and animation events.
 fn metadata(text: &str) -> Result<Metadata> {
@@ -325,6 +329,7 @@ fn metadata(text: &str) -> Result<Metadata> {
                         }
                     }
                     "friend" | "civilian" => result.friendly = true,
+                    "noshadow" => result.noshadow = true,
                     "name" if args.len() >= 2 => result.name = args[1].clone(),
                     "surface" if args.len() >= 3 && args[2] == "+nodraw" => {
                         result.hidden.insert(args[1].to_lowercase());
@@ -361,6 +366,8 @@ struct Data {
     talk_variants: Vec<String>,
     friendly: bool,
     combat: Option<Timing>,
+    /// The native IDLE loop of a placed insane child (`ai/c_insanechild.st`).
+    pupil: Option<pupil::Art>,
     /// Attachment tag bones whose stored rotations were renormalised on load.
     off_norm_tags: BTreeSet<String>,
 }
@@ -381,7 +388,9 @@ impl Data {
         let path = format!("models/{name}.tik");
         let def = Definition::load(assets, &path)?;
         ensure!(!def.model.is_empty(), "NPC requires a skeleton: {name}");
-        let meta = metadata(&String::from_utf8_lossy(&assets.read(&path)?))?;
+        let text = String::from_utf8_lossy(&assets.read(&path)?).into_owned();
+        let meta = metadata(&text)?;
+        let pupil = pupil::Art::load(assets, &text, &def)?;
         let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
         let idle = [
             "idle",
@@ -436,6 +445,9 @@ impl Data {
         }
         let talk_variants = family(&def, &greeting);
         names.extend(idle_variants.iter().chain(&talk_variants).cloned());
+        if let Some(p) = &pupil {
+            names.extend(p.clips().map(str::to_owned));
+        }
         names.extend(
             ["talkbegin", "talkend"]
                 .into_iter()
@@ -512,9 +524,14 @@ impl Data {
             names.extend(
                 [
                     "walk",
+                    "run",
+                    "run_2walk",
+                    "walk_2attack",
                     "alert1",
                     "attack1",
+                    "attack2",
                     "pain1",
+                    "pain2",
                     "death_1",
                     "death_3a",
                     "death_3b",
@@ -569,6 +586,14 @@ impl Data {
             hit: clips["attack1"].frame_time * 14.,
             pain: clips["pain1"].duration(),
             death: clips["death_1"].duration(),
+            settle: clips["run_2walk"].duration(),
+            ready: clips["walk_2attack"].duration(),
+            cock: 0.,
+            pain2: clips["pain2"].duration(),
+            attack2: clips["attack2"].duration(),
+            hit2: clips["attack2"].frame_time * 12.,
+            ready_hit: clips["walk_2attack"].frame_time * 7.,
+            ready_damage: 10.,
         });
         let card_muzzle = if name == "cardguard_spade" {
             let (staff, model) = crate::weapons::read_model(assets, "w_spadestaff")?;
@@ -615,6 +640,7 @@ impl Data {
             talk_variants,
             friendly,
             combat,
+            pupil,
             off_norm_tags,
         })
     }
@@ -713,6 +739,8 @@ struct Model {
     effects: BTreeMap<String, crate::particles::Attached>,
     magma_skins: Option<magma_art::Skins>,
     own_effect: Option<crate::particles::Attached>,
+    /// Ladybug acorn explosion (`fx_acorn_splode.tik` idle clip: shockwave + fire9 sprites).
+    splode: Option<crate::particles::Attached>,
     _material_layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
     face: crate::facial::Face,
     data: Data,
@@ -842,6 +870,10 @@ impl Puppet {
             self.0.meshes[i] = mesh;
         }
     }
+    /// `dlight` emitters of the model's own tiki (the demon king's 300-unit red originemitter).
+    pub(crate) fn effect_lights(&self) -> Vec<crate::lighting::Light> {
+        self.0.own_effect.as_ref().map_or_else(Vec::new, |e| e.lights())
+    }
     pub fn mouth(&mut self, amount: f32) {
         self.2 = amount;
     }
@@ -865,10 +897,24 @@ impl Puppet {
         transform: Transform,
         alpha: f32,
     ) {
+        self.draw_lit_afterimage(clip, time, transform, alpha, 1.);
+    }
+    /// A Phase trail copy. Drawn through the model's own `trail` shader stages
+    /// (`tcmod turb`, `alphaGen fromEntity`, `rgbGen lightingdiffuse`); `alpha` is the
+    /// entity alpha and the copy's age is its fadeout progress (fade time 1.0 s).
+    pub(crate) fn draw_lit_afterimage(
+        &mut self,
+        clip: &str,
+        time: f32,
+        transform: Transform,
+        alpha: f32,
+        _light: f32,
+    ) {
         let d = &self.0.data;
         let Some(animation) = d.clips.get(clip) else {
             return;
         };
+        let alpha = alpha.clamp(0., 1.);
         let pose = d.skeleton.global_pose(&animation.sample(time, true));
         for (surface, mesh) in d.skeleton.surfaces.iter().zip(&mut self.0.meshes) {
             if surface.name.starts_with("cap_") {
@@ -877,9 +923,20 @@ impl Puppet {
             let Some(mesh) = mesh else { continue };
             for (src, dst) in surface.vertices.iter().zip(&mut mesh.vertices) {
                 dst.position = transform.point(src.position(&pose) * d.def.scale);
-                dst.color = [255, 255, 255, (alpha.clamp(0., 1.) * 255.) as u8];
+                dst.normal = Vec4::ZERO;
+                // rgbGen lightingdiffuse: the model shader floors vertex light at 0.18, so a
+                // zero colour leaves only the dark floor plus dynamic lights (blackish copies).
+                dst.color = [0, 0, 0, 255];
             }
-            crate::render_fx::effect(mesh, crate::materials::Blend::Alpha);
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                let n = (mesh.vertices[b].position - mesh.vertices[a].position)
+                    .cross(mesh.vertices[c].position - mesh.vertices[a].position);
+                for i in [a, b, c] {
+                    mesh.vertices[i].normal += n.extend(0.);
+                }
+            }
+            crate::render_fx::skin_effect(mesh, 1. - alpha, alpha);
         }
         gl_use_default_material();
     }
@@ -1033,6 +1090,9 @@ pub fn placed_guards(map: &Bsp, name: &str) -> Vec<Guard> {
 /// Headless rig access for scene-owned Heart/Spade encounter pools.
 pub struct CardRig(Data);
 impl CardRig {
+    pub fn visible(&self, guard: &crate::cards::Guard) -> bool {
+        guard.fade(&self.0) > 0.00001
+    }
     pub fn load(assets: &mut Assets, kind: crate::cards::Kind) -> Result<Self> { Ok(Self(Data::load(assets, kind.model(), &kind.clips().iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())?)) }
     pub fn step(&self, guard: &mut crate::cards::Guard, world: &World, eye: Vec3, out: &mut combat::Feedback) { guard.step(world, eye, &self.0, out); }
 }
@@ -1075,11 +1135,14 @@ impl Model {
         }
     }
     fn draw_frozen(&self) {
+        self.draw_frozen_shell(None);
+    }
+    fn draw_frozen_shell(&self, radius: Option<f32>) {
         if let Some(art) = &self.frozen {
             for (mesh, visible) in self.meshes.iter().zip(&self.visible) {
                 if *visible {
                     if let Some(mesh) = mesh {
-                        art.draw(mesh);
+                        art.draw_shell(mesh, radius);
                     }
                 }
             }
@@ -1145,6 +1208,15 @@ impl Model {
         );
         for (visible, mesh) in self.visible.iter_mut().zip(&self.meshes) {
             *visible = mesh.is_some();
+        }
+        if !d.meta.noshadow && d.def.scale * scale > 0. {
+            let mut triangles = Vec::new();
+            for mesh in self.meshes.iter().flatten() {
+                for t in mesh.indices.chunks_exact(3) {
+                    triangles.push([0, 1, 2].map(|i| mesh.vertices[t[i] as usize].position));
+                }
+            }
+            crate::lighting::queue_figure(transform.translation, triangles);
         }
         // Model instances are shared by many actors. Always restore every mesh.
         for (i, mesh) in removed {
@@ -1237,15 +1309,7 @@ impl Model {
             .as_ref()
             .filter(|_| g.dismember.severed)
             .map(|(pattern, cap, _)| (pattern.as_str(), cap.as_str(), false));
-        let scale = if g.frozen {
-            g.scale * (2.5 - g.time).clamp(0., 1.)
-        } else if g.cut {
-            g.scale * (1. - g.dismember.fade())
-        } else if g.health <= 0. {
-            g.scale * (clip.duration() - g.time).clamp(0., 1.)
-        } else {
-            g.scale
-        };
+        let scale = g.body_scale(clip.duration());
         material.bind();
         self.draw_pose(
             &local,
@@ -1400,6 +1464,11 @@ impl Model {
     fn load_colored(assets: &mut Assets, name: &str, extra: &[String],
         specs: &BTreeMap<String, texture::MaterialSpec>, red: bool) -> Result<Self> {
         let data = Data::load(assets, name, extra)?;
+        // Residents and scripted encounters share this graphics path. Loading
+        // their attack timings for a simulation must never allocate textures.
+        if name == "c_boojum" {
+            crate::boojum::Fx::install(assets, specs)?;
+        }
         let mut meshes = Vec::new();
         let mut material_layers = Vec::new();
         let mut textures: BTreeMap<String, Texture2D> = BTreeMap::new();
@@ -1504,6 +1573,12 @@ impl Model {
                             specs,
                         )?;
                     }
+                    // Blood spurts (fx_bspurt*) use 16 px blood_spray/blood_drip sprites; the engine
+                    // draws a sprite at texture width times scale, so they need the same sizing as
+                    // hit blood or they read as a big soft cloud.
+                    if model.starts_with("fx_bspurt") {
+                        effect = effect.map(crate::particles::Attached::engine_sprite_size);
+                    }
                     if let Some(effect) = effect {
                         effects.insert(model.clone(), effect);
                     }
@@ -1521,6 +1596,11 @@ impl Model {
                 }
             }
         }
+        let splode = if name == "c_ladybug" {
+            crate::particles::Attached::load_clip_bursts(assets, "fx_acorn_splode", Some("idle"), 0.05, specs)?
+        } else {
+            None
+        };
         let mut own_effect = crate::particles::Attached::load(assets, name, specs)?;
         if name == "c_jabberwock" {
             if let Some(effect) = &mut own_effect {
@@ -1549,6 +1629,7 @@ impl Model {
                 None
             },
             own_effect,
+            splode,
             face,
             _material_layers: material_layers,
             data,
@@ -1571,6 +1652,9 @@ struct Actor {
     watch: crate::facial::Watch,
     #[serde(skip)]
     mouth: f32,
+    /// Native IDLE loop and chatter of a placed insane child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pupil: Option<pupil::Idle>,
     story_visible: bool,
     speaking: bool,
     #[serde(default)]
@@ -1852,6 +1936,7 @@ pub struct Npcs {
     clock_art: BTreeMap<usize, clock_art::Art>,
     card_art: BTreeMap<usize, card_art::Art>,
     snark_art: BTreeMap<usize, snark_art::Art>,
+    boojum_art: BTreeMap<usize, boojum_art::Art>,
     magma_art: BTreeMap<usize, magma_art::Art>,
     wildlife_art: BTreeMap<usize, wildlife_art::Art>,
     magma_fire: Option<crate::particles::Attached>,
@@ -1862,6 +1947,8 @@ pub struct Npcs {
     imp_debris: Vec<Prop>,
     chess_ambushes: Vec<chess_spawns::Ambush>,
     pupil_path: Vec<Vec3>,
+    /// Placed insane children with a `target`: their idle behavior follows that path.
+    pathed_pupils: Vec<Vec3>,
     companion_routes: companions::Routes,
     scene_hidden: BTreeSet<String>,
     owns_village: bool,
@@ -1877,6 +1964,8 @@ pub struct Npcs {
     models: Vec<Model>,
     actors: Vec<Actor>,
     material: crate::character::SkinMaterial,
+    /// Live Demon Dice summon: an Actor hull is solid to every other body (published each frame).
+    summon_body: Option<combat::Target>,
     pub greetings: u64,
 }
 impl Npcs {
@@ -1958,6 +2047,7 @@ impl Npcs {
         if let Some(g) = &self.garden { g.validate(s.garden.as_ref())?; }
         self.card_art.clear();
         self.snark_art.clear();
+        self.boojum_art.clear();
         self.burrow_art.clear();
         self.magma_art.clear();
         self.wildlife_art.clear();
@@ -2024,12 +2114,20 @@ impl Npcs {
                 "Resident ownership changed"
             );
             let resident = if let Some(b) = &b.resident {
-                b.matches(
-                    self.resident_initial[index]
-                        .as_ref()
-                        .context("Missing resident seed")?,
-                )?;
-                Some(b.clone())
+                let seed = self.resident_initial[index].as_ref().context("Missing resident seed")?;
+                let mut restored = b.clone();
+                if let (resident::Body::Plant(saved), resident::Body::Plant(original)) =
+                    (&mut restored.body, &seed.body)
+                {
+                    // Old saves placed plants at the editor origin. Only migrate
+                    // that exact position. Re-resolve links from this mount.
+                    if saved.feet == a.spawn.origin {
+                        saved.feet = original.feet;
+                    }
+                    saved.spit_to = original.spit_to;
+                }
+                restored.matches(seed)?;
+                Some(restored)
             } else {
                 self.resident_initial[index].clone().map(|mut p| {
                     match &mut p.body {
@@ -2092,6 +2190,9 @@ impl Npcs {
             a.clock = clock;
             a.resident = resident;
             a.model = model;
+            // An unusable saved idle loop restarts instead of failing the load.
+            let art = self.models[a.model].data.pupil.as_ref();
+            a.pupil = a.pupil.take().filter(|p| art.is_some_and(|art| p.valid(art)));
             matched.insert(index);
         }
         for (index, actor) in self.actors.iter_mut().enumerate() {
@@ -2187,6 +2288,7 @@ impl Npcs {
                 color: vec3(1., 0.7, 0.2),
                 radius: 170.,
                 only_models: false,
+                additive: false,
                 flare: false,
             })
             .chain(
@@ -2203,6 +2305,7 @@ impl Npcs {
                                 color: vec3(0.25, 0., 0.),
                                 radius: 50.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             }]
                         }
@@ -2214,6 +2317,7 @@ impl Npcs {
                                 color: vec3(1., 0.2, 0.2),
                                 radius: 150.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             })
                             .collect::<Vec<_>>(),
@@ -2225,6 +2329,7 @@ impl Npcs {
                                 color: vec3(1., 0.45, 0.1),
                                 radius: 120.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             })
                             .collect(),
@@ -2251,6 +2356,7 @@ impl Npcs {
                     color: vec3(1., 0.2, 0.2),
                     radius: 100.,
                     only_models: false,
+                    additive: false,
                     flare: false,
                 })
             }))
@@ -2271,6 +2377,7 @@ impl Npcs {
         preview: bool,
         combat_preview: bool,
     ) -> Result<Self> {
+        let _stage = crate::frame_profile::load_stage("actors");
         let spawns = if combat_preview && name == "skool1" && entry.is_none() {
             vec![Spawn {
                 resident_spawn: None,
@@ -2321,6 +2428,15 @@ impl Npcs {
             }
         }
         let mut residents = BTreeMap::new();
+        // Static support is fixed for the visit and shared by the live cast,
+        // its save identity and the co-op replica. Never rewrite Spawn.
+        let plant_world = (!preview && spawns.iter().any(|s| s.model == "c_evilmushroom"))
+            .then(|| World::from_bsp(map)).transpose()?;
+        let graph = assets
+            .read(&format!("maps/{name}.pth"))
+            .ok()
+            .and_then(|b| crate::duchess::parse_pth(&b))
+            .map(std::sync::Arc::new);
         if !preview {
             for (id, spawn) in spawns.iter().enumerate() {
                 if !spawn.hidden
@@ -2328,7 +2444,13 @@ impl Npcs {
                     && !crate::levels::serving(name, entry)
                         .any(|r| (r.owns_npc)(&spawn.name, &spawn.model))
                 {
-                    if let Some(p) = resident::Resident::new(spawn, map, name)? {
+                    if let Some(mut p) = resident::Resident::new(spawn, map, name)? {
+                        if let resident::Body::Magma(g) = &mut p.body {
+                            g.graph = graph.clone();
+                        }
+                        if let (Some(world), resident::Body::Plant(plant)) = (&plant_world, &mut p.body) {
+                            plant.settle(world);
+                        }
                         residents.insert(id, p);
                     }
                 }
@@ -2351,6 +2473,7 @@ impl Npcs {
                     speaking: false,
                     ending_talk: false,
                     mouth: 0.,
+                    pupil: None,
                     model,
                     clock: (s.model == crate::clockwork::MODEL
                         && !preview
@@ -2468,6 +2591,7 @@ impl Npcs {
             clock_ambushes: clock_spawns::ambushes(map, name)?,
             card_art: BTreeMap::new(),
             snark_art: BTreeMap::new(),
+            boojum_art: BTreeMap::new(),
             burrow_art: BTreeMap::new(),
             magma_art: BTreeMap::new(),
             wildlife_art: BTreeMap::new(),
@@ -2504,6 +2628,7 @@ impl Npcs {
                 Vec::new()
             },
             pupil_path: ambient::path(map, name, entry)?,
+            pathed_pupils: pupil::pathed(map),
             companion_routes: companions::Routes::load(map, name)?,
             scene_hidden: BTreeSet::new(),
             owns_village: name == "gvillage",
@@ -2525,6 +2650,7 @@ impl Npcs {
             actors,
             material: crate::character::skin_material()?,
             greetings: 0,
+            summon_body: None,
         })
     }
     pub fn summon(&mut self, target: Option<combat::Target>) {
@@ -2548,6 +2674,10 @@ impl Npcs {
                 g.opponents.summon = target;
             }
         }
+    }
+    /// The summoned demon's hull, solid to enemies and to Alice whatever side it fights for.
+    pub fn summon_body(&mut self, body: Option<combat::Target>) {
+        self.summon_body = body;
     }
     pub fn provoke_summon(&mut self, id: usize) {
         if let Some(p) = self.actors.get_mut(id).and_then(|a| a.resident.as_mut()) {
@@ -2601,7 +2731,68 @@ impl Npcs {
     }
     pub fn update(&mut self, dt: f32, world: &World, eye: Vec3) -> combat::Feedback {
         self.player_targets(None);
-        self.update_targets(dt, world, eye, &[eye], &[Some(eye)])
+        let feedback = self.update_targets(dt, world, eye, &[eye], &[Some(eye)]);
+        self.separate_actors(world);
+        feedback
+    }
+    /// Live enemies are solid to each other, as in the original: overlapping
+    /// bodies are pushed apart instead of merging into one line.
+    fn separate_actors(&mut self, world: &World) {
+        // Every live enemy is a solid body of its own hit-box width: the old fixed 16-unit
+        // radius let 64-unit clockwork and card bodies overlap, and ants and residents
+        // were never included.
+        let bodies = self.targets();
+        let mut push = vec![Vec3::ZERO; bodies.len()];
+        for x in 0..bodies.len() {
+            for y in x + 1..bodies.len() {
+                let (a, b) = (&bodies[x], &bodies[y]);
+                let d = b.center - a.center;
+                let flat = d.truncate();
+                let gap = a.half.x + b.half.x;
+                if d.z.abs() >= a.half.z + b.half.z || flat.length() >= gap { continue; }
+                let dir = if flat.length() > 0.01 { flat.normalize() } else { Vec2::X };
+                let shove = dir.extend(0.) * (gap - flat.length()) * 0.5;
+                push[x] -= shove;
+                push[y] += shove;
+            }
+        }
+        if let Some(s) = &self.summon_body {
+            // The summon steers itself; the enemy gives way fully.
+            for (i, b) in bodies.iter().enumerate() {
+                let d = b.center - s.center;
+                let flat = d.truncate();
+                let gap = b.half.x + s.half.x;
+                if d.z.abs() >= b.half.z + s.half.z || flat.length() >= gap { continue; }
+                let dir = if flat.length() > 0.01 { flat.normalize() } else { Vec2::X };
+                push[i] += dir.extend(0.) * (gap - flat.length());
+            }
+        }
+        for (t, delta) in bodies.into_iter().zip(push) {
+            if delta.length_squared() < 1e-6 { continue; }
+            let a = &mut self.actors[t.id];
+            let half = vec3(t.half.x, t.half.x, 25.);
+            if let Some(p) = &mut a.imp { p.feet = combat::walk_body(world, p.feet, delta, half); }
+            else if let Some(p) = &mut a.chess { p.feet = combat::walk_body(world, p.feet, delta, half); }
+            else if let Some(p) = &mut a.guard { p.feet = combat::walk_body(world, p.feet, delta, half); }
+            else if let Some(p) = &mut a.clock { p.feet = combat::walk_body(world, p.feet, delta, half); }
+            else if let Some(p) = &mut a.ant { p.feet = combat::walk_body(world, p.feet, delta, half); }
+        }
+    }
+    /// How far a player standing at `feet` must move to leave the live enemies, so Alice
+    /// cannot walk through them (the original treats actors as solid to the player).
+    pub fn player_push(&self, feet: Vec3) -> Vec3 {
+        let half = crate::collision::PLAYER_HALF;
+        let center = feet + crate::collision::PLAYER_CENTER;
+        let mut out = Vec3::ZERO;
+        for t in self.targets().into_iter().chain(self.summon_body) {
+            let d = center - t.center;
+            let flat = d.truncate();
+            let gap = t.half.x + half.x;
+            if d.z.abs() >= t.half.z + half.z || flat.length() >= gap { continue; }
+            let dir = if flat.length() > 0.01 { flat.normalize() } else { Vec2::X };
+            out += dir.extend(0.) * (gap - flat.length());
+        }
+        out
     }
     /// The host advances the cast once, with both live bodies available to each
     /// enemy. A trigger can be reached by either player in that same step.
@@ -2610,7 +2801,9 @@ impl Npcs {
         let eyes: Vec<_> = players.iter().filter(|p| p.alive).map(|p| p.eye).collect();
         let eye = eyes.first().copied().unwrap_or(players[0].eye);
         let escort_eyes = players.map(|p| p.alive.then_some(p.eye));
-        self.update_targets(dt, world, eye, &eyes, &escort_eyes)
+        let feedback = self.update_targets(dt, world, eye, &eyes, &escort_eyes);
+        self.separate_actors(world);
+        feedback
     }
     fn player_targets(&mut self, players: Option<[combat::PlayerTarget; 2]>) {
         for a in &mut self.actors {
@@ -2733,7 +2926,9 @@ impl Npcs {
                 }
             }
         }
+        let mut bodies = Vec::new();
         for actor in &mut self.actors {
+            let before = actor.time;
             actor.electric = (actor.electric - dt.max(0.)).max(0.);
             if (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
                 || (self.owns_school_first && crate::school::cinema::owns(&actor.spawn.name))
@@ -2766,7 +2961,8 @@ impl Npcs {
                 continue;
             }
             actor.ground(dt, world, &self.models[actor.model].data.meta);
-            if let Some(p) = &mut actor.resident {
+            if actor.resident.is_some() {
+                let p = actor.resident.as_mut().unwrap();
                 p.update(
                     dt,
                     world,
@@ -2775,6 +2971,17 @@ impl Npcs {
                     &mut feedback,
                 );
                 actor.yaw = p.yaw();
+                if p.active && p.health() > 0. {
+                    let half = p.target(0).half;
+                    let feet = match &mut p.body {
+                        resident::Body::Card(g) => Some(&mut g.feet),
+                        resident::Body::Diamond(g) => Some(&mut g.feet),
+                        _ => None,
+                    };
+                    if let Some(feet) = feet {
+                        bodies.push(combat::ground::Body { feet, half });
+                    }
+                }
                 continue;
             }
             if let Some(p) = &mut actor.clock {
@@ -2799,7 +3006,8 @@ impl Npcs {
                 actor.yaw = p.yaw;
                 continue;
             }
-            if let Some(piece) = &mut actor.chess {
+            if actor.chess.is_some() {
+                let piece = actor.chess.as_mut().unwrap();
                 piece.update(
                     dt,
                     world,
@@ -2808,6 +3016,12 @@ impl Npcs {
                     &mut feedback,
                 );
                 actor.yaw = piece.yaw;
+                if piece.active && piece.health > 0. && !piece.script_wait {
+                    bodies.push(combat::ground::Body {
+                        half: piece.kind.half() * piece.scale,
+                        feet: &mut piece.feet,
+                    });
+                }
                 continue;
             }
             if let Some(ant) = &mut actor.ant {
@@ -2821,7 +3035,8 @@ impl Npcs {
                 actor.yaw = ant.yaw;
                 continue;
             }
-            if let Some(guard) = &mut actor.guard {
+            if actor.guard.is_some() {
+                let guard = actor.guard.as_mut().unwrap();
                 let mut events = guard.advance(
                     dt,
                     world,
@@ -2836,6 +3051,14 @@ impl Npcs {
                         .map(|s| (s, guard.target(0).center)),
                 );
                 feedback.append(events);
+                if guard.health > 0. {
+                    bodies.push(combat::ground::Body {
+                        half: guard.target(0).half,
+                        feet: &mut guard.feet,
+                    });
+                }
+                // Guards are never insane children; their body borrow ends the turn.
+                continue;
             } else if actor.spawn.name == "return_insane2"
                 && !self.pupil_path.is_empty()
                 && actor.greeting <= 0.
@@ -2852,7 +3075,78 @@ impl Npcs {
             } else {
                 actor.tick(dt, world, eye);
             }
+            if actor.spawn.model.starts_with("c_insanechild") && actor.time > before {
+                let d = &self.models[actor.model].data;
+                let near = (actor.position() - eye).length_squared() < 1600. * 1600.;
+                let talking = actor.greeting > 0. || actor.speaking;
+                let native = d.pupil.as_ref().filter(|_| {
+                    actor.walk.is_none()
+                        && actor.spawn.animation.is_none()
+                        && !talking
+                        && !self.pathed_pupils.iter().any(|p| p.distance(actor.spawn.origin) < 1.)
+                });
+                if let Some(art) = native {
+                    // The original's IDLE / IDLE_TICK / IDLE_SWIPE loop and `snd_idle` chatter.
+                    let seed = actor.spawn.origin.x.to_bits() ^ actor.spawn.origin.y.to_bits().rotate_left(16)
+                        ^ actor.spawn.origin.z.to_bits().rotate_left(8);
+                    let pupil = actor.pupil.get_or_insert_with(|| pupil::Idle::new(seed, art));
+                    let (played, cry) = pupil.advance(dt, art, |c| d.clips[c].duration());
+                    if near {
+                        for s in played {
+                            let animation = &d.clips[&s.clip];
+                            for command in d.events.between(
+                                &s.clip,
+                                crate::animation_events::Span {
+                                    start: s.start,
+                                    end: s.end,
+                                    duration: animation.duration(),
+                                    frame_time: animation.frame_time,
+                                    looping: true,
+                                    entered: s.entered,
+                                },
+                            ) {
+                                if let crate::animation_events::Command::Sound { path, .. } = command {
+                                    feedback.cue_sounds.push((path.clone(), actor.position()));
+                                }
+                            }
+                        }
+                        if let Some(path) = cry {
+                            feedback.cue_sounds.push((path, actor.position()));
+                        }
+                    }
+                } else if near {
+                    // Scripted, walking or talking children: their clip events only. The
+                    // idle behavior never chatters while it follows a path.
+                    let idle = actor
+                        .spawn
+                        .animation
+                        .as_ref()
+                        .filter(|n| d.clips.contains_key(*n))
+                        .unwrap_or(&d.idle);
+                    let idle = if actor.walk.is_some() { "walk" } else { idle };
+                    let (_, was_clip, was, _) = d.performance(idle, talking, actor.ending_talk, before);
+                    let (_, clip, now, looping) = d.performance(idle, talking, actor.ending_talk, actor.time);
+                    let fresh = was_clip != clip || now < was;
+                    let animation = &d.clips[&clip];
+                    for command in d.events.between(
+                        &clip,
+                        crate::animation_events::Span {
+                            start: if fresh { 0. } else { was },
+                            end: now,
+                            duration: animation.duration(),
+                            frame_time: animation.frame_time,
+                            looping,
+                            entered: fresh,
+                        },
+                    ) {
+                        if let crate::animation_events::Command::Sound { path, .. } = command {
+                            feedback.cue_sounds.push((path.clone(), actor.position()));
+                        }
+                    }
+                }
+            }
         }
+        combat::ground::separate(world, &mut bodies, dt);
         feedback
     }
     pub fn loot_sources(&self) -> Vec<crate::loot::Source> {
@@ -2866,6 +3160,7 @@ impl Npcs {
             .filter_map(|(id, a)| {
                 if let Some(p) = &a.resident {
                     return p.active.then(|| crate::loot::Source {
+                        corpse_visible: p.corpse_visible(&self.models[a.model].data),
                         id,
                         feet: p.position(),
                         dead: p.health() <= 0.,
@@ -2874,6 +3169,7 @@ impl Npcs {
                 }
                 if let Some(p) = &a.clock {
                     return p.active.then_some(crate::loot::Source {
+                        corpse_visible: p.health <= 0. && p.visual(&self.models[a.model].data).is_some(),
                         id,
                         feet: p.feet,
                         dead: p.health <= 0.,
@@ -2882,6 +3178,7 @@ impl Npcs {
                 }
                 if let Some(p) = &a.imp {
                     return p.active.then_some(crate::loot::Source {
+                        corpse_visible: p.health <= 0. && p.visual_scale(&self.models[a.model].data) > 0.00001,
                         id,
                         feet: p.feet,
                         dead: p.health <= 0.,
@@ -2890,6 +3187,7 @@ impl Npcs {
                 }
                 if let Some(p) = &a.chess {
                     return p.active.then_some(crate::loot::Source {
+                        corpse_visible: p.health <= 0. && p.visual_scale(&self.models[a.model].data) > 0.00001,
                         id,
                         feet: p.feet,
                         dead: p.health <= 0.,
@@ -2898,6 +3196,7 @@ impl Npcs {
                 }
                 if let Some(ant) = &a.ant {
                     return ant.enabled.then_some(crate::loot::Source {
+                        corpse_visible: ant.health <= 0. && ant.visual_scale(&self.models[a.model].data) > 0.00001,
                         id,
                         feet: ant.feet,
                         dead: ant.health <= 0.,
@@ -2905,6 +3204,7 @@ impl Npcs {
                     });
                 }
                 a.guard.as_ref().map(|g| crate::loot::Source {
+                    corpse_visible: g.health <= 0. && g.body_scale(self.models[a.model].data.clips[g.clip()].duration()) > 0.,
                     id,
                     feet: g.feet,
                     dead: g.health <= 0.,
@@ -2925,6 +3225,16 @@ impl Npcs {
             Some((id,snark,resident.active && resident.awake))
         })
     }
+    pub fn tether_source(&self, eye: Vec3) -> Option<Vec3> {
+        self.actors.iter().find_map(|actor| {
+            let r = actor.resident.as_ref()?;
+            match &r.body {
+                resident::Body::Wildlife(g) if r.active => g.tether_source(eye),
+                _ => None,
+            }
+        })
+    }
+
     pub fn targets(&self) -> Vec<combat::Target> {
         self.actors
             .iter()
@@ -2977,6 +3287,24 @@ impl Npcs {
                 })
             })
             .collect()
+    }
+    /// Magma Man hand-tag floor decals queued by this tick's steps.
+    pub fn take_puddles(&mut self) -> Vec<Vec3> {
+        self.actors
+            .iter_mut()
+            .filter_map(|a| a.resident.as_mut())
+            .flat_map(|r| r.take_puddles())
+            .collect()
+    }
+    pub fn take_chain_landings(&mut self) -> Vec<(Vec3, Vec3)> {
+        self.actors
+            .iter_mut()
+            .filter_map(|a| a.resident.as_mut())
+            .flat_map(|r| r.take_chain_landings())
+            .collect()
+    }
+    pub fn model_name(&self, id: usize) -> Option<&str> {
+        self.actors.get(id).map(|a| a.spawn.model.as_str())
     }
     pub fn hit(&mut self, hit: combat::Hit) -> Option<(String, &'static str)> {
         let actor = self.actors.get_mut(hit.id)?;
@@ -3334,6 +3662,14 @@ impl Npcs {
             if let Some(p) = &actor.resident {
                 p.draw(model, fullbright, &self.material);
                 if p.active {
+                    if let resident::Body::Boojum(b) = &p.body {
+                        let art = self.boojum_art.entry(id).or_insert_with(|| {
+                            boojum_art::Art::new(model.own_effect.as_ref())
+                        });
+                        art.fire(b, &model.data, camera, atmosphere);
+                    }
+                }
+                if p.active {
                     if let resident::Body::Snark(g) = &p.body {
                         if let Some(art) = self.snark_art.get_mut(&id) {
                             art.smoke(g, &model.data, camera, atmosphere);
@@ -3341,9 +3677,25 @@ impl Npcs {
                     }
                 }
                 if p.active {
+                    if let (resident::Body::Ladybug(b), Some(splode)) = (&p.body, &model.splode) {
+                        for burst in &b.bursts {
+                            let mut effect = splode.fork();
+                            let at = burst.position;
+                            effect.draw(
+                                burst.age,
+                                1.,
+                                |_, _| Transform { translation: at, rotation: Quat::IDENTITY },
+                                |_, _, on| on,
+                                camera,
+                                atmosphere,
+                            );
+                        }
+                    }
+                }
+                if p.active {
                     if let resident::Body::Card(g) = &p.body {
                         if let Some(art) = self.card_art.get_mut(&id) {
-                            art.charge(g, &model.data, camera, atmosphere);
+                            art.charge(g, &model.data, camera, atmosphere, &self.attack_fx);
                         }
                     }
                 }
@@ -3388,12 +3740,24 @@ impl Npcs {
             } else {
                 idle
             };
-            let (mut local, clip, at, looping) = d.performance(
-                idle,
-                actor.greeting > 0. || actor.speaking,
-                actor.ending_talk,
-                actor.time,
-            );
+            let talking = actor.greeting > 0. || actor.speaking;
+            let native = actor
+                .pupil
+                .as_ref()
+                .filter(|_| actor.walk.is_none() && !talking && d.pupil.is_some());
+            let (mut local, clip, at, looping) = if let Some(p) = native {
+                let (clip, at, blend) = p.pose();
+                let mut pose = d.clips[clip].sample(at, true);
+                if let Some((from, weight)) = blend {
+                    let from = &d.clips[from];
+                    for (p, old) in pose.iter_mut().zip(from.sample(from.duration(), false)) {
+                        *p = old.blend(*p, weight);
+                    }
+                }
+                (pose, clip.to_owned(), at, true)
+            } else {
+                d.performance(idle, talking, actor.ending_talk, actor.time)
+            };
             actor.watch.apply(&d.skeleton, &mut local);
             let animation = &d.clips[&clip];
             let visual = d.events.visual(
@@ -4043,7 +4407,7 @@ impl Model {
             None,
         );
         if piece.frozen {
-            self.draw_frozen();
+            self.draw_frozen_shell(Some(crate::fire_imp::HALF.x * scale));
         }
     }
     fn draw_chess(
@@ -4207,6 +4571,7 @@ mod tests {
             speaking: false,
             ending_talk: false,
             mouth: 0.,
+            pupil: None,
             model: 0,
             spawn: Spawn {
                 resident_spawn: None,
@@ -4257,6 +4622,9 @@ mod tests {
             entities,
             models: vec![],
             fogs: vec![],
+            lightgrid: Default::default(),
+            spherelights: Vec::new(),
+            spherelight_lists: Vec::new(),
             shaders: vec![],
             vertices: vec![],
             indices: vec![],
@@ -4265,6 +4633,7 @@ mod tests {
             world_surfaces: 0..0,
             planes: vec![],
             side_planes: vec![],
+            side_shaders: vec![],
             brushes: vec![],
             world_brushes: 0..0,
             world_min: Vec3::ZERO,

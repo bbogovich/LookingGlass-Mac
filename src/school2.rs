@@ -489,8 +489,10 @@ impl School2 {
         if changed {
             println!("School quest: {:?}", self.quest.stage);
             if self.quest.stage == Stage::Battle {
+                // The gym beams hide two spawns from the Gnome's balcony.
+                // Send the whole wave after Alice as soon as the scene ends.
                 for b in &mut self.boojums[..3] {
-                    b.active = true;
+                    b.ambush();
                 }
             }
             if self.quest.stage == Stage::Jumbogrow {
@@ -527,6 +529,7 @@ impl School2 {
             .iter()
             .enumerate()
             .map(|(i, b)| Source {
+                corpse_visible: b.health <= 0. && b.body_scale(self.boojum_timing) > 0.,
                 id: ENEMY_BASE + i,
                 feet: b.feet,
                 grade: Grade::Large,
@@ -535,6 +538,7 @@ impl School2 {
             .collect();
         for (offset, guards) in [(100, &self.guards), (200, &self.reinforcements)] {
             out.extend(guards.iter().enumerate().map(|(i, g)| Source {
+                corpse_visible: g.health <= 0. && g.body_scale(self.guard_timing.death) > 0.,
                 id: ENEMY_BASE + offset + i,
                 feet: g.feet,
                 grade: if g.ranged {
@@ -1223,6 +1227,8 @@ impl Art {
                 "c_boojum",
                 &[
                     "fly",
+                    "idle_base",
+                    "idle_to_fly",
                     "attack_scream",
                     "pain1",
                     "death_part01",
@@ -1289,13 +1295,7 @@ impl Art {
                 continue;
             }
             let (clip, time, looping) = b.clip(s.boojum_timing);
-            let scale = if b.frozen {
-                (2.5 - b.time).clamp(0., 1.)
-            } else if b.health <= 0. {
-                1. - ((b.time - s.boojum_timing.death) / 1.4).clamp(0., 1.)
-            } else {
-                1.
-            };
+            let scale = b.body_scale(s.boojum_timing);
             self.boojum.draw(
                 clip,
                 time,

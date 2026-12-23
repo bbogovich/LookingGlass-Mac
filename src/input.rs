@@ -1,8 +1,10 @@
-//! Gameplay bindings and Windows XInput. Menu controls remain fixed and usable
+//! Gameplay bindings, Windows XInput and Linux evdev pads. Menu controls remain fixed and usable
 //! even when every gameplay action has been rebound. No original DLL is loaded.
 use crate::preferences::Preferences;
 use macroquad::prelude::*;
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
+mod linux_pad;
 
 pub const KEYS: &[(&str, KeyCode)] = &[
     ("W", KeyCode::W),
@@ -196,6 +198,7 @@ struct RawPad {
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))] // Only XInput fills it.
 struct RawState {
     packet: u32,
     pad: RawPad,
@@ -212,7 +215,11 @@ fn read_pad(index: u32) -> Option<RawPad> {
         // Fixed C layout, writable state, index checked by XInput; Windows 10+ system API.
         (unsafe { XInputGetState(index, &mut state) } == 0).then_some(state.pad)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_pad::read(index)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         // macOS: GameController.framework via src/platform; elsewhere always None.
         crate::platform::pad_state(index).map(|p| RawPad {
@@ -298,7 +305,8 @@ impl Pad {
         self.pressed = 0;
         self.nav_down = 0;
         self.nav_pressed = 0;
-        self.neutral_sticks = true;
+        // Sticks stay live across menu/pause boundaries: only buttons need releasing. Requiring the
+        // sticks to re-centre made movement and camera look frozen after opening Alice's Toys.
         self.move_axis = Vec2::ZERO;
         self.look_axis = Vec2::ZERO;
     }
@@ -445,7 +453,7 @@ impl Input {
                 || original.to_owned(),
                 |i| {
                     if self.using_pad && prefs.pad_bindings[i] != "None" {
-                        prefs.pad_bindings[i].clone()
+                        (prefs.pad_bindings[i]).to_string()
                     } else {
                         prefs.bindings[i].clone()
                     }
